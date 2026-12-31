@@ -1,0 +1,39 @@
+name: Real Browser Integration (Manual)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  real-browsers-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Playwright Chromium & puppeteer-core in isolated temp dir
+        run: |
+          PW_DIR="$(mktemp -d)"
+          PUP_DIR="$(mktemp -d)"
+          (cd "$PW_DIR" && npm init -y >/dev/null && npm install --no-audit --no-fund playwright && npx playwright install chromium)
+          (cd "$PUP_DIR" && npm init -y >/dev/null && npm install --no-audit --no-fund puppeteer-core)
+          CHROME_BIN="$(node -e "const p=require('${PW_DIR}/node_modules/playwright'); console.log(p.chromium.executablePath());")"
+          echo "AGENT_PROCS_TEST_PW_DIR=${PW_DIR}" >> "$GITHUB_ENV"
+          echo "AGENT_PROCS_TEST_PUP_DIR=${PUP_DIR}" >> "$GITHUB_ENV"
+          echo "AGENT_PROCS_TEST_CHROME_PATH=${CHROME_BIN}" >> "$GITHUB_ENV"
+          echo "AGENT_PROCS_TEST_PW_CHANNEL=" >> "$GITHUB_ENV"
+
+      - name: Run real-browser lifecycle tests (isolated temp profiles)
+        env:
+          AGENT_PROCS_REAL_BROWSER_TESTS: "1"
+        run: python3 -m unittest discover -s tests -p 'test_real_browsers.py' -v
+
+      - name: Cleanup temp installs
+        if: always()
+        run: rm -rf "${AGENT_PROCS_TEST_PW_DIR:-/nonexistent}" "${AGENT_PROCS_TEST_PUP_DIR:-/nonexistent}"

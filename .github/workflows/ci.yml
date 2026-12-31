@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Python syntax check
+        run: python3 -m py_compile agent_procs/*.py tests/*.py
+
+      - name: JavaScript adapter syntax check
+        run: |
+          for f in adapters/*.mjs adapters/*.cjs; do
+            node --check "$f"
+          done
+
+      - name: Hardcoded-path and secret-exposure check
+        run: |
+          set -e
+          if grep -rnE --exclude-dir=__pycache__ --exclude='*.pyc' '/Users/[a-zA-Z0-9._-]+|/home/[a-zA-Z0-9._-]+' agent_procs/ adapters/ scripts/ tests/ docs/ README.md pyproject.toml; then
+            echo "ERROR: Found hardcoded user path!" >&2
+            exit 1
+          fi
+          if grep -rnE --exclude-dir=__pycache__ --exclude='*.pyc' '(sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})' agent_procs/ adapters/ scripts/ tests/ docs/ README.md pyproject.toml; then
+            echo "ERROR: Found secret-like token pattern!" >&2
+            exit 1
+          fi
+
+      - name: Version and license metadata consistency check
+        run: |
+          python3 - <<'PY'
+          import re, pathlib, tomllib
+          init_v = re.search(r'__version__\s*=\s*"([^"]+)"', pathlib.Path("agent_procs/__init__.py").read_text()).group(1)
+          toml = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          toml_v = toml["project"]["version"]
+          assert init_v == toml_v, f"Version mismatch: __init__.py={init_v} != pyproject.toml={toml_v}"
+          assert toml["project"]["license"] == "LicenseRef-MITNC-1.0", f"Unexpected license: {toml['project'].get('license')}"
+          lic_text = pathlib.Path("LICENSE").read_text()
+          assert "SPDX-License-Identifier: LicenseRef-MITNC-1.0" in lic_text, "Missing SPDX header in LICENSE"
+          print(f"Version and license consistent: {init_v} (LicenseRef-MITNC-1.0)")
+          PY
+
+      - name: Run synthetic unit, security, and lifecycle reliability tests (29 tests)
+        run: |
+          python3 -m unittest discover -s tests -p 'test_agent_procs.py' -v
+          python3 -m unittest discover -s tests -p 'test_lifecycle_reliability.py' -v
+
+      - name: Validate install, uninstall, canary preservation, and registry/report schemas
+        run: |
+          set -euo pipefail
+          TMP_PREFIX="$(mktemp -d)"
+          TMP_STATE="$(mktemp -d)"
+          chmod 700 "$TMP_STATE"
+          mkdir -p "$TMP_PREFIX/bin" "$TMP_PREFIX/share/unrelated"
+          echo "keep" > "$TMP_PREFIX/bin/unrelated-tool"
+          echo "keep" > "$TMP_PREFIX/share/unrelated/keep.txt"
+
+          ./scripts/install.sh --prefix "$TMP_PREFIX"
+          "$TMP_PREFIX/bin/agent-procs" --version | grep -q "0.2.0"
+          test -f "$TMP_PREFIX/share/agent-procs/LICENSE"
+          "$TMP_PREFIX/bin/agent-procs" --state-dir "$TMP_STATE" verify-registry --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['healthy'] and d['read_only'] and d['schema_version']==2"
+          "$TMP_PREFIX/bin/agent-procs" --state-dir "$TMP_STATE" report | python3 -c "
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d['schema_version'] == 2 and d['read_only'] is True
+          for k in ('Active and owned','Expired and owned','Potentially orphaned','Unclassified'):
+              assert k in d['classifications']
+          print('Report schema validated')
+          "
+          ./scripts/uninstall.sh --prefix "$TMP_PREFIX"
+          test -f "$TMP_PREFIX/bin/unrelated-tool"
+          test -f "$TMP_PREFIX/share/unrelated/keep.txt"
+          rm -rf "$TMP_PREFIX" "$TMP_STATE"
+
+# Linux and Windows are intentionally not enabled yet (see README Platform Support Matrix).
